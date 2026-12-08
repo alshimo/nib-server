@@ -65,7 +65,7 @@ npm run deploy                                # vercel --prod
 
 Then add Redis: in the Vercel dashboard open the project → Storage → Create → **Upstash for Redis** (free tier), connect it to the project (it adds `KV_REST_API_URL` and `KV_REST_API_TOKEN`), and deploy again so the functions pick the variables up. Check `GET /v1/config` says `"storage":"redis"`.
 
-The production URL is `https://<project>.vercel.app`. Put it in the app: `NibService.defaultURL` in `Sources/Nib/NibService.swift`. Change limits by editing the environment variables and redeploying (`vercel --prod`); no code changes needed. To pause the service, set `SERVICE_MESSAGE` and redeploy.
+The service is served at `https://nib.alireza.sh` (a custom domain on the Vercel project; `https://nib-server.vercel.app` also works). The app uses that URL: `NibService.defaultURL` in `Sources/Nib/NibService.swift`. Change limits by editing the environment variables and redeploying (`vercel --prod`); no code changes needed. To pause the service, set `SERVICE_MESSAGE` and redeploy.
 
 ## Develop
 
