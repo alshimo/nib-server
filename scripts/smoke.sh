@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Exercises a running service end to end (needs a real OPENAI_API_KEY on the server).
-#   scripts/smoke.sh                      against http://localhost:8787 (npm run dev)
-#   scripts/smoke.sh https://nib-api.example.workers.dev
+#   scripts/smoke.sh                      against http://localhost:8787 (vercel dev --listen 8787)
+#   scripts/smoke.sh https://nib-server.vercel.app
 set -euo pipefail
 BASE="${1:-http://localhost:8787}"
 H=(-H "X-Nib-Client: smoke" -H "Content-Type: application/json")

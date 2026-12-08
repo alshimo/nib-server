@@ -1,4 +1,6 @@
 node_modules/
-.wrangler/
-.dev.vars
+.vercel/
+.env
+.env*.local
 dist/
+.vercel

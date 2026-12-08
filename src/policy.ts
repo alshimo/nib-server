@@ -1,23 +1,12 @@
 /// Pure policy: what the service allows, parsed from the Worker's vars. Nothing here does I/O.
 
-export interface Env {
-  OPENAI_API_KEY: string;
-  USAGE: KVNamespace;
-  ALLOWED_MODELS?: string;
-  DEFAULT_MODEL?: string;
-  TRANSCRIPTION_MODEL?: string;
-  MAX_AUDIO_SECONDS?: string;
-  MAX_AUDIO_BYTES?: string;
-  DAILY_REQUESTS?: string;
-  DAILY_TOKENS?: string;
-  MAX_INPUT_CHARS?: string;
-  MAX_OUTPUT_TOKENS?: string;
-  INSTALLS_PER_IP_PER_DAY?: string;
-  GLOBAL_DAILY_BUDGET_USD?: string;
-  PRICING?: string;
-  TRANSCRIPTION_PRICING?: string;
-  SERVICE_MESSAGE?: string;
-}
+/// The service's settings, read from environment variables (Vercel project settings or .env.local).
+export type Env = Partial<Record<
+  | "OPENAI_API_KEY" | "ALLOWED_MODELS" | "DEFAULT_MODEL" | "TRANSCRIPTION_MODEL" | "MAX_AUDIO_SECONDS"
+  | "MAX_AUDIO_BYTES" | "DAILY_REQUESTS" | "DAILY_TOKENS" | "MAX_INPUT_CHARS" | "MAX_OUTPUT_TOKENS"
+  | "INSTALLS_PER_IP_PER_DAY" | "GLOBAL_DAILY_BUDGET_USD" | "PRICING" | "TRANSCRIPTION_PRICING" | "SERVICE_MESSAGE"
+  | "KV_REST_API_URL" | "KV_REST_API_TOKEN" | "UPSTASH_REDIS_REST_URL" | "UPSTASH_REDIS_REST_TOKEN",
+  string>>;
 
 export interface Policy {
   models: string[];
@@ -60,12 +49,13 @@ function json<T>(value: string | undefined, fallback: T): T {
   }
 }
 
-export function policy(env: Partial<Env>): Policy {
+export function policy(env: Env): Policy {
   const models = (env.ALLOWED_MODELS ?? "gpt-5.6-luna,gpt-5.4-nano,gpt-4o-mini")
     .split(",").map((m) => m.trim()).filter(Boolean);
   const requestedDefault = (env.DEFAULT_MODEL ?? "").trim();
   const defaultModel = models.includes(requestedDefault) ? requestedDefault : models[0];
-  const transcriptionModel = (env.TRANSCRIPTION_MODEL ?? "gpt-4o-mini-transcribe").trim();
+  // Voice is off unless a transcription model is named: it is the costliest feature to give away.
+  const transcriptionModel = (env.TRANSCRIPTION_MODEL ?? "").trim();
   const rawPricing = json<Record<string, [number, number]>>(env.PRICING, {
     "gpt-5.6-luna": [0.2, 1.2], "gpt-5.4-nano": [0.2, 1.25], "gpt-4o-mini": [0.15, 0.6],
   });
@@ -95,9 +85,10 @@ export function policy(env: Partial<Env>): Policy {
 }
 
 /** The body of GET /v1/config: what the app shows and adapts to. */
-export function publicConfig(p: Policy) {
+export function publicConfig(p: Policy, storage: "redis" | "memory" = "redis") {
   return {
     service: "nib",
+    storage,
     models: p.models,
     defaultModel: p.defaultModel,
     transcription: { enabled: p.transcription.enabled, model: p.transcription.model, maxSeconds: p.transcription.maxSeconds },

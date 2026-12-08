@@ -6,53 +6,57 @@
 ///   POST /v1/transcribe  audio transcription (multipart: file, language, prompt, duration_seconds)
 ///
 /// Privacy, by construction: request and response bodies pass through and are never stored or
-/// logged. KV holds only hashed install tokens, daily counters and the day's estimated spend.
+/// logged. The store holds only hashed install tokens, daily counters and the day's estimated spend.
+/// The files in api/ are Vercel's entry points; each one calls `serve` with its route.
 import {
-  Env, ServiceError, chooseModel, errorBody, estimateCost, limitMessages, policy, publicConfig,
-  sanitizeChatBody, transcriptionCost,
+  Env, ServiceError, errorBody, estimateCost, limitMessages, policy, publicConfig, sanitizeChatBody,
+  transcriptionCost,
 } from "./policy";
-import { Store, newToken, sha256Hex } from "./store";
+import { Store, newToken, sha256Hex, storeFromEnv } from "./store";
 
 const OPENAI = "https://api.openai.com/v1";
 const CLIENT_HEADER = "X-Nib-Client";
 
-export default {
-  async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
-    try {
-      return await handle(request, env, ctx);
-    } catch (e) {
-      if (e instanceof ServiceError) return json(errorBody(e), e.status);
-      // Deliberately no logging of the error: it could contain request content.
-      return json({ error: { code: "internal", message: "Nib’s service hit a problem. Try again in a moment." } }, 500);
-    }
-  },
-} satisfies ExportedHandler<Env>;
+export type Route = "config" | "install" | "chat" | "transcribe";
 
-async function handle(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
-  const url = new URL(request.url);
-  const p = policy(env);
-  const store = new Store(env.USAGE);
-
-  if (request.method === "GET" && (url.pathname === "/" || url.pathname === "/v1/config")) {
-    return json(publicConfig(p), 200, { "Cache-Control": "no-store" });
+/** Handles one request for a route, turning service errors into JSON replies. */
+export async function serve(route: Route, request: Request, env: Env = process.env as Env,
+                            store: Store = storeFromEnv(env)): Promise<Response> {
+  try {
+    return await handle(route, request, env, store);
+  } catch (e) {
+    if (e instanceof ServiceError) return json(errorBody(e), e.status);
+    // Deliberately no logging of the error: it could contain request content.
+    return json({ error: { code: "internal", message: "Nib’s service hit a problem. Try again in a moment." } }, 500);
   }
-  if (request.method !== "POST") throw new ServiceError(404, "not_found", "No such endpoint.");
+}
+
+async function handle(route: Route, request: Request, env: Env, store: Store): Promise<Response> {
+  const p = policy(env);
+  if (route === "config") {
+    if (request.method !== "GET") throw new ServiceError(405, "method_not_allowed", "Use GET.");
+    return json(publicConfig(p, store.kind), 200, { "Cache-Control": "no-store" });
+  }
+  if (request.method !== "POST") throw new ServiceError(405, "method_not_allowed", "Use POST.");
   if (!request.headers.get(CLIENT_HEADER)) {
     throw new ServiceError(400, "bad_client", "This service is for the Nib app.");
   }
   if (p.message) throw new ServiceError(503, "service_paused", p.message);
+  if (!env.OPENAI_API_KEY) {
+    throw new ServiceError(503, "not_configured", "Nib’s service isn’t set up yet (no OpenAI key). Add your own API key in Nib Settings.");
+  }
 
-  switch (url.pathname) {
-    case "/v1/install": return install(request, store, p);
-    case "/v1/chat": return chat(request, env, ctx, store, p);
-    case "/v1/transcribe": return transcribe(request, env, ctx, store, p);
-    default: throw new ServiceError(404, "not_found", "No such endpoint.");
+  switch (route) {
+    case "install": return install(request, store, p);
+    case "chat": return chat(request, env, store, p);
+    case "transcribe": return transcribe(request, env, store, p);
   }
 }
 
 async function install(request: Request, store: Store, p: ReturnType<typeof policy>): Promise<Response> {
   // The address is hashed before it's used as a counter key and is never stored as is.
-  const ipHash = await sha256Hex("ip:" + (request.headers.get("CF-Connecting-IP") ?? "unknown"));
+  const ip = request.headers.get("x-real-ip") ?? request.headers.get("x-forwarded-for")?.split(",")[0].trim() ?? "unknown";
+  const ipHash = await sha256Hex("ip:" + ip);
   if ((await store.installsToday(ipHash)) >= p.limits.installsPerIpPerDay) {
     throw new ServiceError(429, "install_limit", limitMessages.installs);
   }
@@ -79,8 +83,7 @@ async function checkBudgets(store: Store, tokenHash: string, p: ReturnType<typeo
   }
 }
 
-async function chat(request: Request, env: Env, ctx: ExecutionContext, store: Store,
-                    p: ReturnType<typeof policy>): Promise<Response> {
+async function chat(request: Request, env: Env, store: Store, p: ReturnType<typeof policy>): Promise<Response> {
   const tokenHash = await authenticate(request, store);
   await checkBudgets(store, tokenHash, p);
   let parsed: unknown;
@@ -105,12 +108,11 @@ async function chat(request: Request, env: Env, ctx: ExecutionContext, store: St
   const completionTokens = Number(usage.completion_tokens ?? 0);
   const cost = estimateCost(model, promptTokens, completionTokens, p);
   if (reply) reply.usage = { ...usage, cost: cost ?? null };
-  ctx.waitUntil(record(store, tokenHash, promptTokens + completionTokens, cost));
+  await record(store, tokenHash, promptTokens + completionTokens, cost);
   return json(reply ?? {}, 200);
 }
 
-async function transcribe(request: Request, env: Env, ctx: ExecutionContext, store: Store,
-                          p: ReturnType<typeof policy>): Promise<Response> {
+async function transcribe(request: Request, env: Env, store: Store, p: ReturnType<typeof policy>): Promise<Response> {
   if (!p.transcription.enabled) {
     throw new ServiceError(403, "voice_not_included",
       "Voice isn’t part of Nib’s free service right now. Add your own OpenAI key in Nib Settings to use it.");
@@ -126,7 +128,7 @@ async function transcribe(request: Request, env: Env, ctx: ExecutionContext, sto
   } catch {
     throw new ServiceError(400, "bad_request", "Expected a multipart upload.");
   }
-  const file = form.get("file") as unknown as File | string | null;
+  const file = form.get("file");
   if (typeof file !== "object" || file === null || file.size === 0) {
     throw new ServiceError(400, "bad_request", "The upload has no audio.");
   }
@@ -152,7 +154,7 @@ async function transcribe(request: Request, env: Env, ctx: ExecutionContext, sto
   if (!upstream.ok) throw upstreamError(upstream.status, reply);
 
   const billedSeconds = Math.max(seconds, 0);
-  ctx.waitUntil(record(store, tokenHash, 0, transcriptionCost(billedSeconds, p)));
+  await record(store, tokenHash, 0, transcriptionCost(billedSeconds, p));
   return json({ text: String(reply?.text ?? ""), model: p.transcription.model }, 200);
 }
 

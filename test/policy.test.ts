@@ -10,7 +10,8 @@ describe("policy", () => {
     const p = policy({});
     expect(p.models).toEqual(["gpt-5.6-luna", "gpt-5.4-nano", "gpt-4o-mini"]);
     expect(p.defaultModel).toBe("gpt-5.6-luna");
-    expect(p.transcription).toEqual({ enabled: true, model: "gpt-4o-mini-transcribe", maxSeconds: 120, maxBytes: 2_000_000 });
+    expect(p.transcription).toEqual({ enabled: false, model: "", maxSeconds: 120, maxBytes: 2_000_000 });
+    expect(policy({ TRANSCRIPTION_MODEL: "gpt-4o-mini-transcribe" }).transcription.enabled).toBe(true);
     expect(p.limits.requestsPerDay).toBe(150);
     expect(p.limits.globalDailyBudgetUSD).toBe(5);
     expect(p.message).toBe("");
@@ -18,7 +19,7 @@ describe("policy", () => {
 
   it("reads vars and falls back on bad values", () => {
     const p = policy({
-      ALLOWED_MODELS: " gpt-4o-mini , gpt-5.4-nano ", DEFAULT_MODEL: "gpt-5.6-sol", TRANSCRIPTION_MODEL: "",
+      ALLOWED_MODELS: " gpt-4o-mini , gpt-5.4-nano ", DEFAULT_MODEL: "gpt-5.6-sol", TRANSCRIPTION_MODEL: " ",
       DAILY_REQUESTS: "abc", MAX_AUDIO_SECONDS: "60", PRICING: "{not json", SERVICE_MESSAGE: " Back soon ",
     });
     expect(p.models).toEqual(["gpt-4o-mini", "gpt-5.4-nano"]);
@@ -86,7 +87,7 @@ describe("costs and days", () => {
   it("estimates from the price table", () => {
     expect(estimateCost("gpt-5.6-luna", 1_000_000, 1_000_000, p)).toBeCloseTo(1.4, 6);
     expect(estimateCost("gpt-9", 10, 10, p)).toBeUndefined();
-    expect(transcriptionCost(120, p)).toBeCloseTo(0.006, 6);
+    expect(transcriptionCost(120, policy({ TRANSCRIPTION_MODEL: "gpt-4o-mini-transcribe" }))).toBeCloseTo(0.006, 6);
     expect(transcriptionCost(60, policy({ TRANSCRIPTION_MODEL: "unknown" }))).toBeUndefined();
   });
   it("uses UTC days with a TTL past the day's end", () => {
