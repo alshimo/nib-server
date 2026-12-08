@@ -2,7 +2,7 @@
 
 The hosted service behind **Nib's free service** in the [Nib](https://github.com/alshimo/Nib) macOS app. It lets Nib work out of the box, without the user bringing an API key: the app sends requests here, and the service forwards them to OpenAI with Nib's own key, within daily limits. The server decides what the free service includes: which models (anything else is refused), how much per day, and whether voice is on (off by default); the app only displays what `/v1/config` says. Users who add their own OpenAI or OpenRouter key in Nib never touch this service.
 
-It runs as Vercel Functions with no dependencies at runtime. Upstash Redis (through the Vercel marketplace) holds hashed install tokens and daily counters.
+It runs as Vercel Functions; the only runtime dependency is the Redis client. A Redis database from the Vercel marketplace holds hashed install tokens and daily counters.
 
 ## What it promises
 
@@ -35,7 +35,7 @@ All of these are environment variables on the Vercel project (Settings → Envir
 
 The global budget is the real ceiling on cost: once the day's estimated spend reaches it, every request gets a friendly "try tomorrow or add your own key" until midnight UTC. Keep the prices in step with OpenAI's list. On top of this, set a hard monthly limit on the OpenAI key itself in the OpenAI dashboard.
 
-Redis increments are atomic, so the limits are exact. Without Redis the service falls back to a memory store per function instance (the config reply says `"storage":"memory"`): good for `vercel dev`, not for the public service, because instances count separately and forget on restart.
+Redis increments are atomic, so the limits are exact. The connection opens on a function's first request and stays open while the instance lives. Without Redis the service falls back to a memory store per function instance (the config reply says `"storage":"memory"`): good for `vercel dev`, not for the public service, because instances count separately and forget on restart.
 
 ## API
 
@@ -63,7 +63,7 @@ vercel env add OPENAI_API_KEY production      # a key made just for this, with a
 npm run deploy                                # vercel --prod
 ```
 
-Then add Redis: in the Vercel dashboard open the project → Storage → Create → **Upstash for Redis** (free tier), connect it to the project (it adds `KV_REST_API_URL` and `KV_REST_API_TOKEN`), and deploy again so the functions pick the variables up. Check `GET /v1/config` says `"storage":"redis"`.
+Then add Redis: in the Vercel dashboard open the project → Storage → Create Database → **Redis** (any marketplace Redis works; the free tier is enough), connect it to the project so it adds `REDIS_URL` (an Upstash REST pair `KV_REST_API_URL` + `KV_REST_API_TOKEN` also works), and deploy again so the functions pick the variables up. Check `GET /v1/config` says `"storage":"redis"`.
 
 The service is served at `https://nib.alireza.sh` (a custom domain on the Vercel project; `https://nib-server.vercel.app` also works). The app uses that URL: `NibService.defaultURL` in `Sources/Nib/NibService.swift`. Change limits by editing the environment variables and redeploying (`vercel --prod`); no code changes needed. To pause the service, set `SERVICE_MESSAGE` and redeploy.
 

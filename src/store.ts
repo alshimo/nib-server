@@ -1,6 +1,6 @@
 /// Install tokens and daily counters. Values are numbers and dates only; never request content.
 ///
-/// Production uses Upstash Redis over REST (the Vercel marketplace integration sets the env vars),
+/// Production uses Redis (a Vercel marketplace database sets REDIS_URL, or an Upstash REST pair),
 /// whose atomic increments keep the limits exact. Without it, a per-process memory store is used:
 /// fine for `vercel dev`, not for the public service, since each function instance counts alone.
 import { ServiceError, counterTTL, utcDay } from "./policy";
@@ -43,81 +43,100 @@ export interface Store {
 /** Tokens are kept for a year of inactivity, then the install registers again. */
 const TOKEN_TTL = 400 * 86_400;
 
+/** Runs one Redis command and returns its reply (RESP types: number, string, null, arrays). */
+export type Exec = (args: (string | number)[]) => Promise<unknown>;
+
 export class RedisStore implements Store {
   readonly kind = "redis";
-  constructor(private url: string, private token: string, private now: () => Date = () => new Date()) {}
+  constructor(private exec: Exec, private now: () => Date = () => new Date()) {}
 
   private day(): string { return utcDay(this.now()); }
 
-  private async send(path: string, body: unknown): Promise<unknown> {
-    let response: Response;
-    try {
-      response = await fetch(this.url + path, {
-        method: "POST",
-        headers: { Authorization: `Bearer ${this.token}`, "Content-Type": "application/json" },
-        body: JSON.stringify(body),
-      });
-    } catch {
-      throw storageDown();
-    }
-    if (!response.ok) throw storageDown();
-    return response.json();
-  }
-
-  private async cmd(...args: (string | number)[]): Promise<unknown> {
-    const reply = (await this.send("", args)) as { result?: unknown; error?: string };
-    if (reply.error) throw storageDown();
-    return reply.result;
-  }
-
-  private async pipeline(...commands: (string | number)[][]): Promise<unknown[]> {
-    const replies = (await this.send("/pipeline", commands)) as { result?: unknown; error?: string }[];
-    if (replies.some((r) => r.error)) throw storageDown();
-    return replies.map((r) => r.result);
-  }
-
   async createToken(token: string): Promise<void> {
-    await this.cmd("SET", `token:${await sha256Hex(token)}`, this.day(), "EX", TOKEN_TTL);
+    await this.exec(["SET", `token:${await sha256Hex(token)}`, this.day(), "EX", TOKEN_TTL]);
   }
 
   async lookupToken(token: string): Promise<string | null> {
     if (!looksLikeToken(token)) return null;
     const hash = await sha256Hex(token);
-    return (await this.cmd("EXISTS", `token:${hash}`)) === 1 ? hash : null;
+    return Number(await this.exec(["EXISTS", `token:${hash}`])) === 1 ? hash : null;
   }
 
   async usage(tokenHash: string): Promise<DayUsage> {
-    const [requests, tokens] = (await this.cmd("HMGET", `usage:${tokenHash}:${this.day()}`, "requests", "tokens")) as (string | null)[];
+    const [requests, tokens] = (await this.exec(["HMGET", `usage:${tokenHash}:${this.day()}`, "requests", "tokens"])) as (string | null)[];
     return { requests: Number(requests ?? 0), tokens: Number(tokens ?? 0) };
   }
 
   async addUsage(tokenHash: string, requests: number, tokens: number): Promise<void> {
     const key = `usage:${tokenHash}:${this.day()}`;
-    await this.pipeline(["HINCRBY", key, "requests", requests], ["HINCRBY", key, "tokens", tokens],
-      ["EXPIRE", key, counterTTL(this.now())]);
+    await this.exec(["HINCRBY", key, "requests", requests]);
+    await this.exec(["HINCRBY", key, "tokens", tokens]);
+    await this.exec(["EXPIRE", key, counterTTL(this.now())]);
   }
 
   async installsToday(ipHash: string): Promise<number> {
-    return Number((await this.cmd("GET", `installs:${ipHash}:${this.day()}`)) ?? 0);
+    return Number((await this.exec(["GET", `installs:${ipHash}:${this.day()}`])) ?? 0);
   }
 
   async addInstall(ipHash: string): Promise<void> {
     const key = `installs:${ipHash}:${this.day()}`;
-    await this.pipeline(["INCR", key], ["EXPIRE", key, counterTTL(this.now())]);
+    await this.exec(["INCR", key]);
+    await this.exec(["EXPIRE", key, counterTTL(this.now())]);
   }
 
   async globalSpend(): Promise<number> {
-    return Number((await this.cmd("GET", `global:${this.day()}`)) ?? 0);
+    return Number((await this.exec(["GET", `global:${this.day()}`])) ?? 0);
   }
 
   async addGlobalSpend(usd: number): Promise<void> {
     const key = `global:${this.day()}`;
-    await this.pipeline(["INCRBYFLOAT", key, usd.toFixed(8)], ["EXPIRE", key, counterTTL(this.now())]);
+    await this.exec(["INCRBYFLOAT", key, usd.toFixed(8)]);
+    await this.exec(["EXPIRE", key, counterTTL(this.now())]);
   }
 }
 
 function storageDown(): ServiceError {
   return new ServiceError(503, "storage", "Nib’s service storage is unavailable. Try again in a moment.");
+}
+
+/** Upstash-style REST: one POST per command, `{"result": …}` back. */
+export function restExec(url: string, token: string): Exec {
+  const base = url.replace(/\/+$/, "");
+  return async (args) => {
+    let response: Response;
+    try {
+      response = await fetch(base, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+        body: JSON.stringify(args),
+      });
+    } catch {
+      throw storageDown();
+    }
+    if (!response.ok) throw storageDown();
+    const reply = (await response.json()) as { result?: unknown; error?: string };
+    if (reply.error) throw storageDown();
+    return reply.result;
+  };
+}
+
+/** A `redis://` or `rediss://` URL (what Vercel's Redis integrations set as REDIS_URL), via node-redis.
+ *  The connection is opened on first use and kept for the life of the process. */
+let client: Promise<import("redis").RedisClientType> | undefined;
+export function urlExec(url: string): Exec {
+  return async (args) => {
+    try {
+      client ??= import("redis").then(({ createClient }) => {
+        const c = createClient({ url, socket: { connectTimeout: 5_000 } }) as import("redis").RedisClientType;
+        c.on("error", () => { /* surfaced per command below; never logged */ });
+        return c.connect();
+      });
+      return await (await client).sendCommand(args.map(String));
+    } catch {
+      client = undefined;
+      throw storageDown();
+    }
+  };
 }
 
 export class MemoryStore implements Store {
@@ -176,11 +195,12 @@ export class MemoryStore implements Store {
   }
 }
 
-/** Redis when the Upstash/Vercel env vars are present, else the memory store (shared per process). */
+/** Redis when a connection URL or REST pair is configured, else the memory store (shared per process). */
 let memory: MemoryStore | undefined;
 export function storeFromEnv(env: Record<string, string | undefined>): Store {
+  if (env.REDIS_URL) return new RedisStore(urlExec(env.REDIS_URL));
   const url = env.KV_REST_API_URL ?? env.UPSTASH_REDIS_REST_URL;
   const token = env.KV_REST_API_TOKEN ?? env.UPSTASH_REDIS_REST_TOKEN;
-  if (url && token) return new RedisStore(url.replace(/\/+$/, ""), token);
+  if (url && token) return new RedisStore(restExec(url, token));
   return (memory ??= new MemoryStore());
 }
